@@ -294,16 +294,18 @@ resolve_release() {
 
 
 check_version() {
-    if [ -x "$INSTALL_DIR/datacode" ]; then
-        installed_version=$("$INSTALL_DIR/datacode" --version 2>/dev/null || echo "")
-
-        if [[ "$installed_version" != "$specific_version" ]]; then
-            print_message info "${MUTED}Installed version: ${NC}$installed_version."
-        else
+    [ -x "$INSTALL_DIR/datacode" ] || return 0
+    local installed_version entry
+    installed_version=$("$INSTALL_DIR/datacode" --version 2>/dev/null || echo "")
+    entry=$(readlink "$INSTALL_DIR/datacode" || true)
+    if [[ "$installed_version" == "$specific_version" && "$entry" == "$HOME/.datacode/runtimes/"*/bin/datacode ]]; then
+        local receipt="${entry%/bin/datacode}/archive.sha256"
+        if [[ -f "$receipt" && "$(cat "$receipt")" == "$manifest_sha" ]]; then
             print_message info "${MUTED}Version ${NC}$specific_version${MUTED} already installed"
             exit 0
         fi
     fi
+    print_message info "${MUTED}Installed version: ${NC}$installed_version."
 }
 
 
@@ -436,30 +438,52 @@ download_and_install() {
         exit 1
     fi
 
-    local next="$INSTALL_DIR/.datacode.new.$$"
-    cp "$extract/bin/datacode" "$next"
-    chmod 755 "$next"
-
-    if [ -d "$extract/tree-sitter" ]; then
-        local trees="$INSTALL_DIR/.tree-sitter.new.$$"
-        rm -rf "$trees"
-        cp -R "$extract/tree-sitter" "$trees"
-        rm -rf "$INSTALL_DIR/tree-sitter"
-        mv "$trees" "$INSTALL_DIR/tree-sitter"
-    fi
-    if [ -f "$extract/LICENSE" ]; then
-        cp "$extract/LICENSE" "$INSTALL_DIR/LICENSE"
-    fi
-
-    mv "$next" "$INSTALL_DIR/datacode"
+    install_bundle "$extract/bin/datacode" "$extract"
 }
+
+# Each running CLI resolves sidecars relative to its own executable. Switch the
+# public entry in one rename and keep older bundles available to live processes.
+install_bundle() (
+    local binary="$1" archive="${2:-}" bundle dir
+    dir=$(dirname "$binary")
+    mkdir -p "$HOME/.datacode/runtimes"
+    bundle=$(mktemp -d "$HOME/.datacode/runtimes/runtime.XXXXXXXX")
+    trap 'if [[ ! "$bundle/bin/datacode" -ef "$INSTALL_DIR/datacode" ]]; then rm -rf "$bundle"; fi' EXIT
+    if [ -n "$archive" ]; then
+        mv "$archive/bin" "$bundle/bin"
+        printf '%s\n' "$manifest_sha" > "$bundle/archive.sha256"
+        if [ -d "$archive/tree-sitter" ] && [ ! -d "$bundle/bin/tree-sitter" ]; then
+            cp -R "$archive/tree-sitter" "$bundle/bin/"
+        fi
+        if [ -f "$archive/LICENSE" ]; then
+            cp "$archive/LICENSE" "$bundle/"
+        fi
+    else
+        mkdir "$bundle/bin"
+        cp "$binary" "$bundle/bin/datacode"
+        # A local executable can be selected directly from an unpacked Runtime.
+        if [[ "$(basename "$dir")" == bin && ( -f "$dir/../datacode-runtime.json" || -f "$dir/../package.json" ) ]]; then
+            local asset
+            for asset in tree-sitter kilo-sandbox-mutation-worker.js kilo-sandbox-network-relay.js kilo-sandbox-seccomp bwrap licenses console; do
+                if [ -e "$dir/$asset" ]; then
+                    cp -R "$dir/$asset" "$bundle/bin/"
+                fi
+            done
+        fi
+    fi
+    chmod 755 "$bundle/bin/datacode"
+    if [ -f "$bundle/LICENSE" ]; then
+        cp "$bundle/LICENSE" "$bundle/license.next"
+        mv -f "$bundle/license.next" "$INSTALL_DIR/LICENSE"
+    fi
+    ln -s "$bundle/bin/datacode" "$bundle/entry"
+    mv -f "$bundle/entry" "$INSTALL_DIR/datacode"
+    trap - EXIT
+)
 
 install_from_binary() {
     print_message info "\n${MUTED}Installing ${NC}DataCode ${MUTED}from: ${NC}$binary_path"
-    local next="$INSTALL_DIR/.datacode.new.$$"
-    cp "$binary_path" "$next"
-    chmod 755 "$next"
-    mv "$next" "$INSTALL_DIR/datacode"
+    install_bundle "$binary_path"
 }
 
 if [ -n "$binary_path" ]; then
